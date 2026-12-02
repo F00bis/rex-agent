@@ -1,0 +1,32 @@
+{
+  "type": "function",
+  "function": {
+    "name": "read",
+    "description": "Reads a range of numbered lines from a regular UTF-8 text file in the workspace. Use glob to discover files and directories. Lines longer than 8192 bytes before or within the requested page cause an error. The response byte limit may shorten the page. If the result includes next_line, pass it as start_line to continue reading.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A file path relative to the agent's startup directory, such as 'src/main.go' or './src/main.go'. Absolute paths, '..' components, and symlinks are not allowed. Hidden files and directories are excluded, except that the final filename may be '.gitignore'."
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "The 1-based line number to start reading from. Defaults to 1."
+        },
+        "line_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100,
+          "description": "The maximum number of lines to return. Defaults to 100. EOF or the response byte limit may end the page sooner."
+        }
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    }
+  }
+}
