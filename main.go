@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -43,19 +44,30 @@ func main() {
 
 	agent := NewAgent(*client, getUserInput, modelName, *verbose)
 
+	workspace, err := os.Open(".")
+	if err != nil {
+		log.Fatalf("open startup workspace: %v", err)
+	}
+	defer workspace.Close()
+
 	var tools []Tool
-
-	glob, _ := NewTool("./tools/glob.json", HandleGlob)
-	grep, _ := NewTool("./tools/grep.json", HandleGrep)
-
-	tools = append(tools, glob)
-	tools = append(tools, grep)
-
+	for _, spec := range []struct {
+		path    string
+		execute func(context.Context, json.RawMessage) (string, error)
+	}{
+		{"./tools/glob.json", HandleGlob},
+		{"./tools/grep.json", HandleGrep},
+		{"./tools/read.json", newReadHandler(workspace)},
+	} {
+		tool, err := NewTool(spec.path, spec.execute)
+		if err != nil {
+			log.Fatalf("load tool %s: %v", spec.path, err)
+		}
+		tools = append(tools, tool)
+	}
 	agent.AddTools(tools)
 
-	err := agent.Run(ctx)
-
-	if err != nil {
+	if err := agent.Run(ctx); err != nil {
 		fmt.Printf("Error %s\n", err)
 	}
 }
