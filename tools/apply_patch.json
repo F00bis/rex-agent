@@ -1,0 +1,18 @@
+{
+  "type": "function",
+  "function": {
+    "name": "apply_patch",
+    "description": "Apply a batch of file and directory changes in the startup workspace. Validation runs before any changes. Operations apply in patch order; an I/O failure may leave earlier changes applied.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "patchText": {
+          "type": "string",
+          "description": "Use LF lines. Start with '*** Begin Patch', then up to 64 operation sections, then '*** End Patch'. '*** Add Directory: <path>' creates one directory and '*** Delete Directory: <path>' removes one directory; neither takes a body. The directory must be empty when deleted, including hidden entries. Earlier sections can empty it; deletion is never recursive. Parent directories must exist on disk or have been created by an earlier section. '*** Add File: <path>' takes lines prefixed with '+' (each ends in LF; no body creates an empty file). '*** Delete File: <path>' takes no body. '*** Update File: <path>' takes one or more hunks, each starting with bare '@@'. Immediately after the update header, an optional '*** Move to: <path>' renames the file, with zero or more hunks. Within a hunk, prefix lines with a space for exact unchanged context, '-' for removals, or '+' for insertions. The context and removed lines must match one contiguous block in the original file exactly once. Hunks must be in file order and not overlap. Anchor insertions with an unchanged line unless the file is empty. Do not include line numbers, fuzzy context headers, or EOF directives. Use distinct workspace-relative paths for all sources and destinations, with no trailing slash, '..', symlinks, or hidden paths (except a file named '.gitignore'). Adds and moves cannot overwrite existing entries. Content updates require UTF-8 LF text. Limits: 1 MiB patch text, 256 hunks and 4 MiB per updated file, and 16 MiB total prepared contents."
+        }
+      },
+      "required": ["patchText"],
+      "additionalProperties": false
+    }
+  }
+}
