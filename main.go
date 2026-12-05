@@ -58,6 +58,7 @@ func main() {
 		{"./tools/glob.json", HandleGlob},
 		{"./tools/grep.json", HandleGrep},
 		{"./tools/read.json", newReadHandler(workspace)},
+		{"./tools/apply_patch.json", newPatchHandler(workspace)},
 	} {
 		tool, err := NewTool(spec.path, spec.execute)
 		if err != nil {

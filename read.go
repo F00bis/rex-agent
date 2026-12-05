@@ -93,22 +93,26 @@ func parseReadArgs(msg json.RawMessage) (readArgs, error) {
 	if args.LineCount < 1 || args.LineCount > 500 {
 		return args, fmt.Errorf("line_count must be between 1 and 500, got %d", args.LineCount)
 	}
-	if !filepath.IsLocal(args.Path) || strings.ContainsRune(args.Path, 0) {
-		return args, fmt.Errorf("path must be a non-empty workspace-relative path: %q", args.Path)
+	return args, validateWorkspacePath(args.Path)
+}
+
+func validateWorkspacePath(path string) error {
+	if !filepath.IsLocal(path) || strings.ContainsRune(path, 0) {
+		return fmt.Errorf("path must be a non-empty workspace-relative path: %q", path)
 	}
-	parts := strings.Split(filepath.ToSlash(args.Path), "/")
+	parts := strings.Split(filepath.ToSlash(path), "/")
 	for i, part := range parts {
 		if part == "." || part == ".gitignore" && i == len(parts)-1 {
 			continue
 		}
 		if part == ".." {
-			return args, fmt.Errorf("path must not contain '..' components: %q", args.Path)
+			return fmt.Errorf("path must not contain '..' components: %q", path)
 		}
 		if strings.HasPrefix(part, ".") {
-			return args, fmt.Errorf("hidden paths are not allowed: %q", args.Path)
+			return fmt.Errorf("hidden paths are not allowed: %q", path)
 		}
 	}
-	return args, nil
+	return nil
 }
 
 func openReadFile(workspace *os.File, path string) (*os.File, error) {
