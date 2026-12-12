@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"strings"
-	"time"
 
 	openrouter "github.com/OpenRouterTeam/go-sdk"
 	"github.com/OpenRouterTeam/go-sdk/models/components"
@@ -41,15 +41,26 @@ func (a *Agent) AddTools(tools []Tool) {
 
 func (a *Agent) Run(ctx context.Context) error {
 	conversation := []components.ChatMessages{}
+	out := os.Stdout
+	terminalOutput := isTerminal(out)
+	interactive := terminalOutput && isTerminal(os.Stdin)
+	color := useColor(terminalOutput)
+	rewrite := canRewriteProgress(terminalOutput)
+	userLabel := colorLabel("You", userColor, color)
+	rexLabel := colorLabel("rex", rexColor, color)
 
 	if a.verbose {
 		log.Println("Starting chat session...")
 	}
 
-	fmt.Printf("Chatting with %s\n", a.model)
+	fmt.Fprintf(out, "Chatting with %s\n", a.model)
 
 	for {
-		fmt.Print("\u001b[94mYou\u001b[0m: ")
+		if interactive {
+			fmt.Fprintf(out, "%s: ", userLabel)
+		} else {
+			fmt.Fprintf(out, "%s:\n", userLabel)
+		}
 
 		userMessage, ok := a.getUserInput()
 
@@ -88,62 +99,18 @@ func (a *Agent) Run(ctx context.Context) error {
 			log.Println("Sending message to provider...")
 		}
 
-		chunks := make(chan string, 64)
+		events := make(chan turnEvent, 64)
 		done := make(chan struct{})
-
-		render := func(chunks <-chan string, done chan<- struct{}) {
+		go func() {
 			defer close(done)
+			renderTurn(out, events, rexLabel, rewrite)
+		}()
 
-			ticker := time.NewTicker(16 * time.Millisecond)
-			defer ticker.Stop()
-
-			frames := []string{"|", "/", "-", "\\"}
-			frame := 0
-			started := false
-
-			spinnerTicker := time.NewTicker(64 * time.Millisecond)
-			defer spinnerTicker.Stop()
-
-			var pending []rune
-
-			for chunks != nil || len(pending) > 0 {
-				select {
-				case <-spinnerTicker.C:
-					if !started {
-						fmt.Printf("\r%s Thinking...", frames[frame])
-						frame = (frame + 1) % len(frames)
-					}
-				case delta, ok := <-chunks:
-					if !ok {
-						chunks = nil
-					} else {
-						pending = append(pending, []rune(delta)...)
-					}
-				case <-ticker.C:
-					n := min(2, len(pending))
-					if n > 0 {
-						if !started {
-							spinnerTicker.Stop()
-							fmt.Print("\r\x1b[2K")
-							started = true
-						}
-						fmt.Print(string(pending[:n]))
-						pending = pending[n:]
-					}
-				}
-			}
-		}
-
-		go render(chunks, done)
-
-		onDelta := func(delta string) {
-			chunks <- delta
-		}
-
-		nextConversation, err := a.RunTurn(ctx, conversation, onDelta)
-		close(chunks)
+		nextConversation, err := a.runTurn(ctx, conversation, func(event turnEvent) {
+			events <- event
+		})
+		close(events)
 		<-done
-		fmt.Println()
 
 		if err != nil {
 			if a.verbose {
@@ -259,12 +226,24 @@ func (a *Agent) RunInference(ctx context.Context, conversation []components.Chat
 }
 
 func (a *Agent) RunTurn(ctx context.Context, conversation []components.ChatMessages, onDelta func(string)) ([]components.ChatMessages, error) {
+	return a.runTurn(ctx, conversation, func(event turnEvent) {
+		if event.kind == turnText && onDelta != nil {
+			onDelta(event.text)
+		}
+	})
+}
+
+func (a *Agent) runTurn(ctx context.Context, conversation []components.ChatMessages, emit func(turnEvent)) ([]components.ChatMessages, error) {
+	modelEvent := turnModelWait
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		message, err := a.RunInference(ctx, conversation, onDelta)
+		emit(turnEvent{kind: modelEvent})
+		message, err := a.RunInference(ctx, conversation, func(delta string) {
+			emit(turnEvent{kind: turnText, text: delta})
+		})
 
 		if err != nil {
 			return nil, err
@@ -276,28 +255,40 @@ func (a *Agent) RunTurn(ctx context.Context, conversation []components.ChatMessa
 			return conversation, nil
 		}
 
-		for _, call := range message.ToolCalls {
+		for i, call := range message.ToolCalls {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 
 			handler, exists := a.handlers[call.Function.Name]
+			event := turnEvent{tool: call.Function.Name, position: i + 1, total: len(message.ToolCalls)}
 
 			var result string
 
 			switch {
 			case !exists || handler == nil:
 				result = fmt.Sprintf("Tool error: unknown tool %q", call.Function.Name)
+				event.reason = "unknown tool"
 			case !json.Valid([]byte(call.Function.Arguments)):
 				result = "Tool error: arguments must be valid JSON"
+				event.reason = "invalid arguments"
 			default:
-				output, err := handler(ctx, json.RawMessage(call.Function.Arguments))
+				args := json.RawMessage(call.Function.Arguments)
+				event.kind = turnToolStarted
+				event.detail = toolProgressDetail(event.tool, args)
+				emit(event)
+				output, err := handler(ctx, args)
 
 				if err != nil {
 					result = fmt.Sprintf("Tool error: %v", err)
+					event.reason = "tool returned an error"
 				} else {
 					result = output
 				}
+			}
+			if event.reason != "" {
+				event.kind = turnToolFailed
+				emit(event)
 			}
 
 			toolMessage := components.CreateChatMessagesTool(
@@ -310,5 +301,6 @@ func (a *Agent) RunTurn(ctx context.Context, conversation []components.ChatMessa
 
 			conversation = append(conversation, toolMessage)
 		}
+		modelEvent = turnToolHandoff
 	}
 }
