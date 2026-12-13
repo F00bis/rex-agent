@@ -10,21 +10,27 @@ import (
 	"os"
 
 	openrouter "github.com/OpenRouterTeam/go-sdk"
+	"golang.org/x/term"
 )
 
 func main() {
 	ctx := context.Background()
 
 	verbose := flag.Bool("verbose", false, "enable verbose logging")
+	flag.Parse()
 
-	if *verbose {
+	if err := run(ctx, *verbose); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, verbose bool) error {
+	interactive := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+	if !interactive && verbose {
 		log.SetOutput(os.Stderr)
 		log.SetFlags(log.LstdFlags | log.Lshortfile)
 		log.Println("Verbose logging enabled")
-	} else {
-		log.SetOutput(os.Stdout)
-		log.SetFlags(0)
-		log.SetPrefix("")
 	}
 
 	client := openrouter.New(
@@ -33,20 +39,22 @@ func main() {
 
 	modelName := "deepseek/deepseek-v4.1-flash-1017"
 
-	scanner := bufio.NewScanner(os.Stdin)
-	getUserInput := func() (string, bool) {
-		if !scanner.Scan() {
-			return "", false
+	var getUserInput func() (string, bool)
+	if !interactive {
+		scanner := bufio.NewScanner(os.Stdin)
+		getUserInput = func() (string, bool) {
+			if !scanner.Scan() {
+				return "", false
+			}
+			return scanner.Text(), true
 		}
-
-		return scanner.Text(), true
 	}
 
-	agent := NewAgent(*client, getUserInput, modelName, *verbose)
+	agent := NewAgent(*client, getUserInput, modelName, verbose)
 
 	workspace, err := os.Open(".")
 	if err != nil {
-		log.Fatalf("open startup workspace: %v", err)
+		return fmt.Errorf("open startup workspace: %w", err)
 	}
 	defer workspace.Close()
 
@@ -62,13 +70,24 @@ func main() {
 	} {
 		tool, err := NewTool(spec.path, spec.execute)
 		if err != nil {
-			log.Fatalf("load tool %s: %v", spec.path, err)
+			return fmt.Errorf("load tool %s: %w", spec.path, err)
 		}
 		tools = append(tools, tool)
 	}
 	agent.AddTools(tools)
 
-	if err := agent.Run(ctx); err != nil {
-		fmt.Printf("Error %s\n", err)
+	if interactive {
+		var logger *log.Logger
+		if verbose {
+			file, err := os.CreateTemp("", "rex-agent-*.log")
+			if err != nil {
+				return fmt.Errorf("open TUI debug log: %w", err)
+			}
+			defer file.Close()
+			defer fmt.Fprintln(os.Stderr, "Rex Agent log:", file.Name())
+			logger = log.New(file, "", log.LstdFlags)
+		}
+		return runChatTUI(ctx, agent, logger)
 	}
+	return agent.Run(ctx)
 }
