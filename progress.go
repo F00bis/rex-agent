@@ -2,38 +2,10 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
-
-type toolProgress struct {
-	text   string
-	failed bool
-}
-
-func toolProgressLabel(tool string, args json.RawMessage, position, total int, reason string) toolProgress {
-	action, name := "Running tool", "Tool call"
-	switch tool {
-	case "glob":
-		action, name = "Finding files", "File lookup"
-	case "grep":
-		action, name = "Searching file contents", "Search"
-	case "read":
-		action, name = "Reading file", "Read"
-	case "apply_patch":
-		action, name = "Applying patch", "Patch"
-	}
-	suffix := fmt.Sprintf(" (%d/%d)", position, total)
-	if reason != "" {
-		return toolProgress{text: name + " failed: " + reason + suffix, failed: true}
-	}
-	if detail := toolProgressDetail(tool, args); detail != "" {
-		action += " " + detail
-	}
-	return toolProgress{text: action + "…" + suffix}
-}
 
 func toolProgressDetail(tool string, raw json.RawMessage) string {
 	switch tool {
@@ -70,7 +42,7 @@ func toolProgressDetail(tool string, raw json.RawMessage) string {
 		if json.Unmarshal(raw, &args) != nil {
 			return ""
 		}
-		// Preview only the first target; patch contents stay out of progress.
+		// Preview only the first target; patch contents never go into progress.
 		begin, rest, ok := strings.Cut(args.Text, "\n")
 		if !ok || begin != patchBegin {
 			return ""
@@ -85,8 +57,8 @@ func toolProgressDetail(tool string, raw json.RawMessage) string {
 	return ""
 }
 
-// quoteProgress escapes controls and truncates between escapes so the preview
-// remains compact and single-line.
+// quoteProgress makes controls and wide characters visible as ASCII escapes,
+// truncating between escapes so the preview stays compact and single-line.
 func quoteProgress(s string, maxWidth int) string {
 	var b strings.Builder
 	b.WriteByte('"')

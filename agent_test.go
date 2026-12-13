@@ -370,7 +370,10 @@ func TestAgentRunTurnCancellation(t *testing.T) {
 				cancel()
 				return "canceled", nil
 			})})
-			conversation, err := agent.RunTurn(ctx, []components.ChatMessages{agentTestUser("Search")}, nil)
+			var events []turnEvent
+			conversation, err := agent.runTurn(ctx, []components.ChatMessages{agentTestUser("Search")}, func(event turnEvent) {
+				events = append(events, event)
+			})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("error = %v, want context.Canceled", err)
 			}
@@ -379,6 +382,13 @@ func TestAgentRunTurnCancellation(t *testing.T) {
 			}
 			if calls != wantCalls {
 				t.Errorf("handler calls = %d, want %d", calls, wantCalls)
+			}
+			if wantCalls == 0 {
+				if len(events) != 0 {
+					t.Errorf("events = %+v, want none before inference", events)
+				}
+			} else if len(events) != 2 || events[0].kind != turnModelWait || events[1].kind != turnToolStarted {
+				t.Errorf("events = %+v, want initial wait and first tool only", events)
 			}
 		})
 	}
@@ -488,8 +498,14 @@ func TestAgentRunEOF(t *testing.T) {
 }
 
 func TestAgentRunPreservesHistory(t *testing.T) {
+	first := agentTestTextDelta("I’ll check the files.")
+	const searchArgs = `{"pattern":"RunTurn","path":"."}`
+	first.ToolCalls = []components.ChatStreamToolCall{
+		agentTestCallDelta(0, "search", "grep", searchArgs),
+		agentTestCallDelta(1, "read", "read", `{"path":`),
+	}
 	agent, client := newAgentTestClient(t,
-		agentTestStream(t, agentTestToolChunk(agentTestCallDelta(0, "call", "lookup", "{}"))),
+		agentTestStream(t, agentTestChunk(first)),
 		agentTestStream(t, agentTestChunk(agentTestTextDelta("好🙂"))),
 		agentTestStream(t, agentTestChunk(agentTestTextDelta("OK"))),
 	)
@@ -504,35 +520,51 @@ func TestAgentRunPreservesHistory(t *testing.T) {
 		return input[reads-1], true
 	}
 	toolCalls := 0
-	agent.AddTools([]Tool{agentTestTool("lookup", func(context.Context, json.RawMessage) (string, error) {
-		toolCalls++
-		return "files found", nil
-	})})
+	agent.AddTools([]Tool{
+		agentTestTool("grep", func(context.Context, json.RawMessage) (string, error) {
+			toolCalls++
+			return "files found", nil
+		}),
+		agentTestTool("read", func(context.Context, json.RawMessage) (string, error) {
+			toolCalls++
+			return "unexpected read", nil
+		}),
+	})
 	output, err := captureAgentOutput(t, func() error { return agent.Run(t.Context()) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCall := components.ChatAssistantMessage{
-		Role:      components.ChatAssistantMessageRoleAssistant,
-		ToolCalls: []components.ChatToolCall{agentTestCall("call", "lookup", "{}")},
+	wantCall := agentTestAssistant("I’ll check the files.")
+	wantCall.ToolCalls = []components.ChatToolCall{
+		agentTestCall("search", "grep", searchArgs),
+		agentTestCall("read", "read", `{"path":`),
 	}
 	want := []components.ChatMessages{
 		agentTestUser("Find files"),
 		components.CreateChatMessagesAssistant(wantCall),
-		agentTestToolResult("call", "files found"),
+		agentTestToolResult("search", "files found"),
+		agentTestToolResult("read", "Tool error: arguments must be valid JSON"),
 		components.CreateChatMessagesAssistant(agentTestAssistant("好🙂")),
 		agentTestUser("Thanks"),
 	}
-	for i, length := range []int{1, 3, 5} {
+	for i, length := range []int{1, 4, 6} {
 		assertAgentJSON(t, client.requests[i].Messages, want[:length])
 	}
 	if reads != 3 || toolCalls != 1 {
 		t.Errorf("input reads = %d, tool calls = %d; want 3 and 1", reads, toolCalls)
 	}
-	for _, text := range []string{"Chatting with test-model", "好🙂", "OK", "Ending chat session"} {
+	progress := "rex: Waiting for model…\n" +
+		"rex: I’ll check the files.\n" +
+		"rex: Searching file contents \"RunTurn\"… (1/2)\n" +
+		"rex: Read failed: invalid arguments (2/2)\n" +
+		"rex: 好🙂\nYou:\n"
+	for _, text := range []string{"Chatting with test-model\nYou:\n", progress, "rex: Waiting for model…\nrex: OK\nYou:\n", "Ending chat session"} {
 		if !strings.Contains(output, text) {
 			t.Errorf("output = %q, want containing %q", output, text)
 		}
+	}
+	if strings.Contains(output, "\x1b") {
+		t.Errorf("redirected output contains an escape sequence: %q", output)
 	}
 }
 
@@ -551,7 +583,7 @@ func TestAgentRunInferenceFailureDrainsOutput(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Error from provider: provider failed") {
 		t.Fatalf("error = %v, want provider failure", err)
 	}
-	if !strings.Contains(output, "部分🙂\n") {
+	if !strings.Contains(output, "rex: 部分🙂\n") {
 		t.Errorf("output = %q, want complete rendered text followed by a newline", output)
 	}
 	if reads != 1 {
