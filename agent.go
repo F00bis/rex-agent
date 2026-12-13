@@ -82,18 +82,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			log.Printf("User message received %q", userMessage)
 		}
 
-		chatUserMessage := []components.ChatMessages{
-			components.CreateChatMessagesUser(
-				components.ChatUserMessage{
-					Content: components.CreateChatUserMessageContentStr(
-						userMessage,
-					),
-					Role: components.ChatUserMessageRoleUser,
-				},
-			),
-		}
-
-		conversation = append(conversation, chatUserMessage...)
+		conversation = append(conversation, userChatMessage(userMessage))
 
 		if a.verbose {
 			log.Println("Sending message to provider...")
@@ -129,7 +118,36 @@ func (a *Agent) Run(ctx context.Context) error {
 	return nil
 }
 
+func userChatMessage(text string) components.ChatMessages {
+	return components.CreateChatMessagesUser(components.ChatUserMessage{
+		Content: components.CreateChatUserMessageContentStr(text),
+		Role:    components.ChatUserMessageRoleUser,
+	})
+}
+
 func (a *Agent) RunInference(ctx context.Context, conversation []components.ChatMessages, onDelta func(string)) (components.ChatAssistantMessage, error) {
+	return a.runInference(ctx, conversation, turnObserver{onDelta: onDelta})
+}
+
+type thinkingSummary struct {
+	text string
+	key  summaryKey
+}
+
+type summaryKey struct {
+	id       string
+	index    int64
+	hasIndex bool
+}
+
+type turnObserver struct {
+	onDelta    func(string)
+	onRound    func() // before each inference round after the first
+	onSummary  func(thinkingSummary)
+	onProgress func(toolProgress)
+}
+
+func (a *Agent) runInference(ctx context.Context, conversation []components.ChatMessages, observer turnObserver) (components.ChatAssistantMessage, error) {
 	res, err := a.client.Chat.Send(ctx, components.ChatRequest{
 		Model:    &a.model,
 		Messages: conversation,
@@ -170,11 +188,27 @@ func (a *Agent) RunInference(ctx context.Context, conversation []components.Chat
 				continue
 			}
 
+			if observer.onSummary != nil {
+				for _, detail := range choice.Delta.ReasoningDetails {
+					summary := detail.ReasoningDetailSummary
+					if summary == nil || summary.Summary == "" {
+						continue
+					}
+					var key summaryKey
+					if summary.Index != nil {
+						key.index, key.hasIndex = *summary.Index, true
+					} else if id, ok := summary.ID.Get(); ok && id != nil {
+						key.id = *id
+					}
+					observer.onSummary(thinkingSummary{text: summary.Summary, key: key})
+				}
+			}
+
 			if delta, ok := choice.Delta.Content.Get(); ok && delta != nil {
 				text.WriteString(*delta)
 
-				if onDelta != nil {
-					onDelta(*delta)
+				if observer.onDelta != nil {
+					observer.onDelta(*delta)
 				}
 			}
 
@@ -263,7 +297,8 @@ func (a *Agent) runTurn(ctx context.Context, conversation []components.ChatMessa
 			handler, exists := a.handlers[call.Function.Name]
 			event := turnEvent{tool: call.Function.Name, position: i + 1, total: len(message.ToolCalls)}
 
-			var result string
+			var result, reason string
+			args := json.RawMessage(call.Function.Arguments)
 
 			switch {
 			case !exists || handler == nil:
