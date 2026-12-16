@@ -52,6 +52,7 @@ func TestRenderTurnGroupsConsecutiveTools(t *testing.T) {
 	sequence := []turnEvent{
 		{kind: turnModelWait},
 		{kind: turnText, text: "I’ll "},
+		{kind: turnSummary, summary: thinkingSummary{text: "TUI-only summary"}},
 		{kind: turnText, text: "look."},
 		{kind: turnToolStarted, tool: "grep", position: 1, total: 6},
 		{kind: turnText}, // Empty deltas do not end a group or print a label.

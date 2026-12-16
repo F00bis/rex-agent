@@ -35,26 +35,6 @@ func colorLabel(label, color string, enabled bool) string {
 	return color + label + "\x1b[39m"
 }
 
-type turnEventKind uint8
-
-const (
-	turnText turnEventKind = iota
-	turnModelWait
-	turnToolStarted
-	turnToolFailed
-	turnToolHandoff
-)
-
-type turnEvent struct {
-	kind     turnEventKind
-	text     string
-	tool     string
-	detail   string
-	position int
-	total    int
-	reason   string
-}
-
 func renderTurn(out io.Writer, events <-chan turnEvent, rexLabel string, rewrite bool) {
 	ticker := time.NewTicker(16 * time.Millisecond)
 	defer ticker.Stop()
@@ -120,8 +100,7 @@ func renderTurn(out io.Writer, events <-chan turnEvent, rexLabel string, rewrite
 		switch event.kind {
 		case turnToolHandoff:
 		case turnToolStarted:
-			suffix := fmt.Sprintf(" (%d/%d)", event.position, event.total)
-			fmt.Fprintf(out, "%s%s\n", prefix, event.toolStatus(suffix, progressWidth))
+			fmt.Fprintf(out, "%s%s\n", prefix, event.toolStatus(event.positionSuffix(), progressWidth))
 		default:
 			fmt.Fprintf(out, "%s%s\n", prefix, clipProgress(event.status(), progressWidth))
 		}
@@ -134,6 +113,9 @@ func renderTurn(out io.Writer, events <-chan turnEvent, rexLabel string, rewrite
 				finishText()
 				finishProgress()
 				return
+			}
+			if event.kind == turnSummary {
+				continue
 			}
 			if event.kind == turnText {
 				if event.text == "" {
@@ -152,12 +134,25 @@ func renderTurn(out io.Writer, events <-chan turnEvent, rexLabel string, rewrite
 }
 
 func (event turnEvent) status() string {
-	if event.kind == turnModelWait {
+	switch event.kind {
+	case turnModelWait:
 		return "Waiting for model…"
+	case turnToolHandoff:
+		return "Reviewing tool results…"
+	case turnToolStarted:
+		action, _ := toolLabels(event.tool)
+		if event.detail != "" {
+			action += " " + event.detail
+		}
+		return action + "…" + event.positionSuffix()
 	}
 
 	_, name := toolLabels(event.tool)
-	return fmt.Sprintf("%s failed: %s (%d/%d)", name, event.reason, event.position, event.total)
+	return name + " failed: " + event.reason + event.positionSuffix()
+}
+
+func (event turnEvent) positionSuffix() string {
+	return fmt.Sprintf(" (%d/%d)", event.position, event.total)
 }
 
 func (event turnEvent) toolStatus(suffix string, width int) string {

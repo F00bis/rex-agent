@@ -126,7 +126,7 @@ func userChatMessage(text string) components.ChatMessages {
 }
 
 func (a *Agent) RunInference(ctx context.Context, conversation []components.ChatMessages, onDelta func(string)) (components.ChatAssistantMessage, error) {
-	return a.runInference(ctx, conversation, turnObserver{onDelta: onDelta})
+	return a.runInference(ctx, conversation, textEvents(onDelta))
 }
 
 type thinkingSummary struct {
@@ -140,14 +140,37 @@ type summaryKey struct {
 	hasIndex bool
 }
 
-type turnObserver struct {
-	onDelta    func(string)
-	onRound    func() // before each inference round after the first
-	onSummary  func(thinkingSummary)
-	onProgress func(toolProgress)
+type turnEventKind uint8
+
+const (
+	turnText turnEventKind = iota
+	turnModelWait
+	turnToolStarted
+	turnToolFailed
+	turnToolHandoff
+	turnSummary
+)
+
+type turnEvent struct {
+	kind     turnEventKind
+	text     string
+	tool     string
+	detail   string
+	position int
+	total    int
+	reason   string
+	summary  thinkingSummary
 }
 
-func (a *Agent) runInference(ctx context.Context, conversation []components.ChatMessages, observer turnObserver) (components.ChatAssistantMessage, error) {
+func textEvents(onDelta func(string)) func(turnEvent) {
+	return func(event turnEvent) {
+		if event.kind == turnText && onDelta != nil {
+			onDelta(event.text)
+		}
+	}
+}
+
+func (a *Agent) runInference(ctx context.Context, conversation []components.ChatMessages, emit func(turnEvent)) (components.ChatAssistantMessage, error) {
 	res, err := a.client.Chat.Send(ctx, components.ChatRequest{
 		Model:    &a.model,
 		Messages: conversation,
@@ -188,7 +211,7 @@ func (a *Agent) runInference(ctx context.Context, conversation []components.Chat
 				continue
 			}
 
-			if observer.onSummary != nil {
+			if emit != nil {
 				for _, detail := range choice.Delta.ReasoningDetails {
 					summary := detail.ReasoningDetailSummary
 					if summary == nil || summary.Summary == "" {
@@ -200,15 +223,15 @@ func (a *Agent) runInference(ctx context.Context, conversation []components.Chat
 					} else if id, ok := summary.ID.Get(); ok && id != nil {
 						key.id = *id
 					}
-					observer.onSummary(thinkingSummary{text: summary.Summary, key: key})
+					emit(turnEvent{kind: turnSummary, summary: thinkingSummary{text: summary.Summary, key: key}})
 				}
 			}
 
 			if delta, ok := choice.Delta.Content.Get(); ok && delta != nil {
 				text.WriteString(*delta)
 
-				if observer.onDelta != nil {
-					observer.onDelta(*delta)
+				if emit != nil {
+					emit(turnEvent{kind: turnText, text: *delta})
 				}
 			}
 
@@ -260,11 +283,7 @@ func (a *Agent) runInference(ctx context.Context, conversation []components.Chat
 }
 
 func (a *Agent) RunTurn(ctx context.Context, conversation []components.ChatMessages, onDelta func(string)) ([]components.ChatMessages, error) {
-	return a.runTurn(ctx, conversation, func(event turnEvent) {
-		if event.kind == turnText && onDelta != nil {
-			onDelta(event.text)
-		}
-	})
+	return a.runTurn(ctx, conversation, textEvents(onDelta))
 }
 
 func (a *Agent) runTurn(ctx context.Context, conversation []components.ChatMessages, emit func(turnEvent)) ([]components.ChatMessages, error) {
@@ -275,9 +294,7 @@ func (a *Agent) runTurn(ctx context.Context, conversation []components.ChatMessa
 		}
 
 		emit(turnEvent{kind: modelEvent})
-		message, err := a.RunInference(ctx, conversation, func(delta string) {
-			emit(turnEvent{kind: turnText, text: delta})
-		})
+		message, err := a.runInference(ctx, conversation, emit)
 
 		if err != nil {
 			return nil, err
@@ -297,18 +314,17 @@ func (a *Agent) runTurn(ctx context.Context, conversation []components.ChatMessa
 			handler, exists := a.handlers[call.Function.Name]
 			event := turnEvent{tool: call.Function.Name, position: i + 1, total: len(message.ToolCalls)}
 
-			var result, reason string
+			var result string
 			args := json.RawMessage(call.Function.Arguments)
 
 			switch {
 			case !exists || handler == nil:
 				result = fmt.Sprintf("Tool error: unknown tool %q", call.Function.Name)
 				event.reason = "unknown tool"
-			case !json.Valid([]byte(call.Function.Arguments)):
+			case !json.Valid(args):
 				result = "Tool error: arguments must be valid JSON"
 				event.reason = "invalid arguments"
 			default:
-				args := json.RawMessage(call.Function.Arguments)
 				event.kind = turnToolStarted
 				event.detail = toolProgressDetail(event.tool, args)
 				emit(event)

@@ -42,22 +42,22 @@ type chatEntry struct {
 	renderWidth int
 }
 
-type turnRunner func(context.Context, []components.ChatMessages, turnObserver) ([]components.ChatMessages, error)
+type turnRunner func(context.Context, []components.ChatMessages, func(turnEvent)) ([]components.ChatMessages, error)
 
 type turnResult struct {
 	history []components.ChatMessages
 	err     error
 }
 
-type turnEvent struct {
+type tuiTurnEvent struct {
 	delta    []byte
 	summary  *thinkingSummary
-	progress *toolProgress
+	progress *turnEvent
 	newRound bool
 	result   *turnResult
 }
 
-type turnEvents []turnEvent
+type turnEvents []tuiTurnEvent
 type revealTickMsg struct{}
 
 type chatTUI struct {
@@ -79,10 +79,10 @@ type chatTUI struct {
 
 	history         []components.ChatMessages
 	entries         []chatEntry
-	events          <-chan turnEvent
-	pending         []turnEvent // presentation queue, in provider order
-	assistant       int         // active reply row, or -1 before its first text
-	thinking        int         // active thinking row, or -1 when stopped
+	events          <-chan tuiTurnEvent
+	pending         []tuiTurnEvent // presentation queue, in provider order
+	assistant       int            // active reply row, or -1 before its first text
+	thinking        int            // active thinking row, or -1 when stopped
 	summaries       map[summaryKey]int
 	spinning        bool
 	revealScheduled bool
@@ -171,18 +171,18 @@ func (m *chatTUI) submit() tea.Cmd {
 	m.input.Reset()
 	m.entries = append(m.entries, chatEntry{role: "You", text: text})
 	m.receivedText = false
-	m.beginRound("Waiting for model…")
+	m.beginRound(turnEvent{kind: turnModelWait}.status())
 	spin := m.syncSpinner()
 	m.updateTranscript(follow)
 
 	history := append(slices.Clone(m.history), userChatMessage(text))
-	events := make(chan turnEvent, turnBufferSize)
+	events := make(chan tuiTurnEvent, turnBufferSize)
 	m.events = events
 	m.worker.Add(1)
 	go func() {
 		defer m.worker.Done()
 		defer close(events)
-		send := func(event turnEvent) {
+		send := func(event tuiTurnEvent) {
 			select {
 			case events <- event:
 			case <-m.ctx.Done():
@@ -191,15 +191,20 @@ func (m *chatTUI) submit() tea.Cmd {
 		if m.logger != nil {
 			m.logger.Println("Starting turn")
 		}
-		next, err := m.run(m.ctx, history, turnObserver{
-			onDelta: func(delta string) {
-				if delta != "" {
-					send(turnEvent{delta: []byte(delta)})
+		next, err := m.run(m.ctx, history, func(event turnEvent) {
+			switch event.kind {
+			case turnText:
+				if event.text != "" {
+					send(tuiTurnEvent{delta: []byte(event.text)})
 				}
-			},
-			onRound:    func() { send(turnEvent{newRound: true}) },
-			onSummary:  func(summary thinkingSummary) { send(turnEvent{summary: &summary}) },
-			onProgress: func(progress toolProgress) { send(turnEvent{progress: &progress}) },
+			case turnToolHandoff:
+				send(tuiTurnEvent{newRound: true})
+			case turnSummary:
+				send(tuiTurnEvent{summary: &event.summary})
+			case turnToolStarted, turnToolFailed:
+				send(tuiTurnEvent{progress: &event})
+				// The initial model wait is already visible on submission.
+			}
 		})
 		if m.logger != nil {
 			if err != nil {
@@ -208,7 +213,7 @@ func (m *chatTUI) submit() tea.Cmd {
 				m.logger.Println("Turn completed")
 			}
 		}
-		send(turnEvent{result: &turnResult{history: next, err: err}})
+		send(tuiTurnEvent{result: &turnResult{history: next, err: err}})
 	}()
 
 	return tea.Batch(readTurnEvents(m.ctx, events), spin)
@@ -216,7 +221,7 @@ func (m *chatTUI) submit() tea.Cmd {
 
 // A single command reads this channel at a time. Drain available events together
 // to avoid rewrapping the whole transcript for every small streaming fragment.
-func readTurnEvents(ctx context.Context, events <-chan turnEvent) tea.Cmd {
+func readTurnEvents(ctx context.Context, events <-chan tuiTurnEvent) tea.Cmd {
 	return func() tea.Msg {
 		select {
 		case <-ctx.Done():
@@ -356,25 +361,26 @@ func (m *chatTUI) advanceTranscript(budget int) tea.Cmd {
 				}
 			}
 		case event.newRound:
-			m.beginRound("Reviewing tool results…")
+			m.beginRound(turnEvent{kind: turnToolHandoff}.status())
 			m.holdProgress = true
 			budget = 0
 			changed = true
 		case event.progress != nil:
 			role := "Thinking"
 			m.thinking = len(m.entries)
-			if event.progress.failed {
+			failed := event.progress.kind == turnToolFailed
+			if failed {
 				role, m.thinking = "Tool failed", -1
 			}
-			m.entries = append(m.entries, chatEntry{role: role, text: event.progress.text})
+			m.entries = append(m.entries, chatEntry{role: role, text: event.progress.status()})
 			m.assistant = -1
-			m.holdProgress = !event.progress.failed
+			m.holdProgress = !failed
 			changed = true
 		case event.summary != nil:
 			m.addSummary(event.summary)
 			changed = true
 		}
-		*event = turnEvent{}
+		*event = tuiTurnEvent{}
 		m.pending = m.pending[1:]
 	}
 	spin := m.syncSpinner()

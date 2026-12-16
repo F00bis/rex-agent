@@ -323,13 +323,13 @@ func TestChatTUILayoutResizes(t *testing.T) {
 func TestChatTUIQuitCancelsBlockedStream(t *testing.T) {
 	full := make(chan struct{})
 	stopped := make(chan struct{})
-	run := func(ctx context.Context, _ []components.ChatMessages, observer turnObserver) ([]components.ChatMessages, error) {
+	run := func(ctx context.Context, _ []components.ChatMessages, emit func(turnEvent)) ([]components.ChatMessages, error) {
 		defer close(stopped)
 		for range turnBufferSize {
-			observer.onDelta("queued")
+			emit(turnEvent{kind: turnText, text: "queued"})
 		}
 		close(full)
-		observer.onDelta("blocked until the turn is canceled")
+		emit(turnEvent{kind: turnText, text: "blocked until the turn is canceled"})
 		return nil, ctx.Err()
 	}
 	m := newChatTUI(t.Context(), "model", run, nil)
