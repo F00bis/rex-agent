@@ -63,7 +63,7 @@ func run(ctx context.Context, verbose bool) error {
 		path    string
 		execute func(context.Context, json.RawMessage) (string, error)
 	}{
-		{"./tools/glob.json", HandleGlob},
+		{"./tools/glob.json", newGlobHandler(workspace)},
 		{"./tools/grep.json", HandleGrep},
 		{"./tools/read.json", newReadHandler(workspace)},
 		{"./tools/apply_patch.json", newPatchHandler(workspace)},
