@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -39,18 +38,7 @@ func run(ctx context.Context, verbose bool) error {
 
 	modelName := "deepseek/deepseek-v4.1-flash-1017"
 
-	var getUserInput func() (string, bool)
-	if !interactive {
-		scanner := bufio.NewScanner(os.Stdin)
-		getUserInput = func() (string, bool) {
-			if !scanner.Scan() {
-				return "", false
-			}
-			return scanner.Text(), true
-		}
-	}
-
-	agent := NewAgent(*client, getUserInput, modelName, verbose)
+	agent := NewAgent(*client, modelName)
 
 	workspace, err := os.Open(".")
 	if err != nil {
@@ -75,6 +63,7 @@ func run(ctx context.Context, verbose bool) error {
 		tools = append(tools, tool)
 	}
 	agent.AddTools(tools)
+	session := newChatSession(agent.runTurn)
 
 	if interactive {
 		var logger *log.Logger
@@ -87,7 +76,14 @@ func run(ctx context.Context, verbose bool) error {
 			defer fmt.Fprintln(os.Stderr, "Rex Agent log:", file.Name())
 			logger = log.New(file, "", log.LstdFlags)
 		}
-		return runChatTUI(ctx, agent, logger)
+		return runChatTUI(ctx, modelName, session, logger)
 	}
-	return agent.Run(ctx)
+	var logger *log.Logger
+	if verbose {
+		logger = log.Default()
+	}
+	terminalOutput := isTerminal(os.Stdout)
+	return runChatCLI(ctx, session, os.Stdin, os.Stdout, cliOptions{
+		model: modelName, color: useColor(terminalOutput), rewrite: canRewriteProgress(terminalOutput), logger: logger,
+	})
 }

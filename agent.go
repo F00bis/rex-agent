@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
-	"os"
 	"strings"
 
 	openrouter "github.com/OpenRouterTeam/go-sdk"
@@ -13,21 +11,14 @@ import (
 )
 
 type Agent struct {
-	client       openrouter.OpenRouter
-	model        string
-	getUserInput func() (string, bool)
-	verbose      bool
-	definitions  []components.ChatFunctionTool
-	handlers     map[string]func(context.Context, json.RawMessage) (string, error)
+	client      openrouter.OpenRouter
+	model       string
+	definitions []components.ChatFunctionTool
+	handlers    map[string]func(context.Context, json.RawMessage) (string, error)
 }
 
-func NewAgent(client openrouter.OpenRouter, getUserMessage func() (string, bool), model string, verbose bool) *Agent {
-	return &Agent{
-		client:       client,
-		getUserInput: getUserMessage,
-		model:        model,
-		verbose:      verbose,
-	}
+func NewAgent(client openrouter.OpenRouter, model string) *Agent {
+	return &Agent{client: client, model: model}
 }
 
 func (a *Agent) AddTools(tools []Tool) {
@@ -39,127 +30,8 @@ func (a *Agent) AddTools(tools []Tool) {
 	}
 }
 
-func (a *Agent) Run(ctx context.Context) error {
-	conversation := []components.ChatMessages{}
-	out := os.Stdout
-	terminalOutput := isTerminal(out)
-	interactive := terminalOutput && isTerminal(os.Stdin)
-	color := useColor(terminalOutput)
-	rewrite := canRewriteProgress(terminalOutput)
-	userLabel := colorLabel("You", userColor, color)
-	rexLabel := colorLabel("rex", rexColor, color)
-
-	if a.verbose {
-		log.Println("Starting chat session...")
-	}
-
-	fmt.Fprintf(out, "Chatting with %s\n", a.model)
-
-	for {
-		if interactive {
-			fmt.Fprintf(out, "%s: ", userLabel)
-		} else {
-			fmt.Fprintf(out, "%s:\n", userLabel)
-		}
-
-		userMessage, ok := a.getUserInput()
-
-		if !ok {
-			if a.verbose {
-				log.Println("User input ended. Exiting loop")
-			}
-
-			break
-		}
-
-		if userMessage == "" {
-			if a.verbose {
-				log.Println("Skipping empty message")
-			}
-		}
-
-		if a.verbose {
-			log.Printf("User message received %q", userMessage)
-		}
-
-		conversation = append(conversation, userChatMessage(userMessage))
-
-		if a.verbose {
-			log.Println("Sending message to provider...")
-		}
-
-		events := make(chan turnEvent, 64)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			renderTurn(out, events, rexLabel, rewrite)
-		}()
-
-		nextConversation, err := a.runTurn(ctx, conversation, func(event turnEvent) {
-			events <- event
-		})
-		close(events)
-		<-done
-
-		if err != nil {
-			if a.verbose {
-				log.Printf("Error during inference")
-			}
-			return err
-		}
-
-		conversation = nextConversation
-	}
-
-	if a.verbose {
-		log.Println("Ending chat session")
-	}
-
-	return nil
-}
-
-func userChatMessage(text string) components.ChatMessages {
-	return components.CreateChatMessagesUser(components.ChatUserMessage{
-		Content: components.CreateChatUserMessageContentStr(text),
-		Role:    components.ChatUserMessageRoleUser,
-	})
-}
-
 func (a *Agent) RunInference(ctx context.Context, conversation []components.ChatMessages, onDelta func(string)) (components.ChatAssistantMessage, error) {
 	return a.runInference(ctx, conversation, textEvents(onDelta))
-}
-
-type thinkingSummary struct {
-	text string
-	key  summaryKey
-}
-
-type summaryKey struct {
-	id       string
-	index    int64
-	hasIndex bool
-}
-
-type turnEventKind uint8
-
-const (
-	turnText turnEventKind = iota
-	turnModelWait
-	turnToolStarted
-	turnToolFailed
-	turnToolHandoff
-	turnSummary
-)
-
-type turnEvent struct {
-	kind     turnEventKind
-	text     string
-	tool     string
-	detail   string
-	position int
-	total    int
-	reason   string
-	summary  thinkingSummary
 }
 
 func textEvents(onDelta func(string)) func(turnEvent) {

@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -477,120 +475,6 @@ func TestAgentAddToolsReplacesRegistry(t *testing.T) {
 	}
 }
 
-func TestAgentRunEOF(t *testing.T) {
-	for _, verbose := range []bool{false, true} {
-		t.Run(fmt.Sprintf("verbose=%t", verbose), func(t *testing.T) {
-			agent, _ := newAgentTestClient(t)
-			agent.verbose = verbose
-			agent.getUserInput = func() (string, bool) { return "", false }
-			output, err := captureAgentOutput(t, func() error { return agent.Run(t.Context()) })
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(output, "Chatting with test-model") {
-				t.Errorf("output = %q, want model banner", output)
-			}
-			if verbose && !strings.Contains(output, "Ending chat session") {
-				t.Errorf("output = %q, want session completion log", output)
-			}
-		})
-	}
-}
-
-func TestAgentRunPreservesHistory(t *testing.T) {
-	first := agentTestTextDelta("I’ll check the files.")
-	const searchArgs = `{"pattern":"RunTurn","path":"."}`
-	first.ToolCalls = []components.ChatStreamToolCall{
-		agentTestCallDelta(0, "search", "grep", searchArgs),
-		agentTestCallDelta(1, "read", "read", `{"path":`),
-	}
-	agent, client := newAgentTestClient(t,
-		agentTestStream(t, agentTestChunk(first)),
-		agentTestStream(t, agentTestChunk(agentTestTextDelta("好🙂"))),
-		agentTestStream(t, agentTestChunk(agentTestTextDelta("OK"))),
-	)
-	agent.verbose = true
-	input := []string{"Find files", "Thanks"}
-	reads := 0
-	agent.getUserInput = func() (string, bool) {
-		reads++
-		if reads > len(input) {
-			return "", false
-		}
-		return input[reads-1], true
-	}
-	toolCalls := 0
-	agent.AddTools([]Tool{
-		agentTestTool("grep", func(context.Context, json.RawMessage) (string, error) {
-			toolCalls++
-			return "files found", nil
-		}),
-		agentTestTool("read", func(context.Context, json.RawMessage) (string, error) {
-			toolCalls++
-			return "unexpected read", nil
-		}),
-	})
-	output, err := captureAgentOutput(t, func() error { return agent.Run(t.Context()) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantCall := agentTestAssistant("I’ll check the files.")
-	wantCall.ToolCalls = []components.ChatToolCall{
-		agentTestCall("search", "grep", searchArgs),
-		agentTestCall("read", "read", `{"path":`),
-	}
-	want := []components.ChatMessages{
-		agentTestUser("Find files"),
-		components.CreateChatMessagesAssistant(wantCall),
-		agentTestToolResult("search", "files found"),
-		agentTestToolResult("read", "Tool error: arguments must be valid JSON"),
-		components.CreateChatMessagesAssistant(agentTestAssistant("好🙂")),
-		agentTestUser("Thanks"),
-	}
-	for i, length := range []int{1, 4, 6} {
-		assertAgentJSON(t, client.requests[i].Messages, want[:length])
-	}
-	if reads != 3 || toolCalls != 1 {
-		t.Errorf("input reads = %d, tool calls = %d; want 3 and 1", reads, toolCalls)
-	}
-	progress := "rex: Waiting for model…\n" +
-		"rex: I’ll check the files.\n" +
-		"rex: Searching file contents \"RunTurn\"… (1/2)\n" +
-		"rex: Read failed: invalid arguments (2/2)\n" +
-		"rex: 好🙂\nYou:\n"
-	for _, text := range []string{"Chatting with test-model\nYou:\n", progress, "rex: Waiting for model…\nrex: OK\nYou:\n", "Ending chat session"} {
-		if !strings.Contains(output, text) {
-			t.Errorf("output = %q, want containing %q", output, text)
-		}
-	}
-	if strings.Contains(output, "\x1b") {
-		t.Errorf("redirected output contains an escape sequence: %q", output)
-	}
-}
-
-func TestAgentRunInferenceFailureDrainsOutput(t *testing.T) {
-	agent, _ := newAgentTestClient(t, agentTestStream(t,
-		agentTestChunk(agentTestTextDelta("部分🙂")),
-		components.ChatStreamChunk{Error: &components.ChatStreamChunkError{Code: 503, Message: "provider failed"}},
-	))
-	agent.verbose = true
-	reads := 0
-	agent.getUserInput = func() (string, bool) {
-		reads++
-		return "Hi", reads == 1
-	}
-	output, err := captureAgentOutput(t, func() error { return agent.Run(t.Context()) })
-	if err == nil || !strings.Contains(err.Error(), "Error from provider: provider failed") {
-		t.Fatalf("error = %v, want provider failure", err)
-	}
-	if !strings.Contains(output, "rex: 部分🙂\n") {
-		t.Errorf("output = %q, want complete rendered text followed by a newline", output)
-	}
-	if reads != 1 {
-		t.Errorf("input reads = %d, want 1 after inference failure", reads)
-	}
-}
-
 // The fake replaces the SDK's HTTP boundary, so requests and SSE decoding still
 // exercise the real SDK without network access or API credentials.
 type agentTestHTTPClient struct {
@@ -674,7 +558,7 @@ func newAgentTestClient(t *testing.T, replies ...agentTestReply) (*Agent, *agent
 		openrouter.WithSecurity("test-key"),
 		openrouter.WithRetryConfig(retry.Config{Strategy: "none"}),
 	)
-	return NewAgent(*sdk, func() (string, bool) { return "", false }, "test-model", false), client
+	return NewAgent(*sdk, "test-model"), client
 }
 
 func agentTestBodyReply(reader io.Reader) agentTestReply {
@@ -782,31 +666,4 @@ func assertAgentJSON(t *testing.T, got, want any) {
 	if !reflect.DeepEqual(gotValue, wantValue) {
 		t.Errorf("got  %s\nwant %s", gotJSON, wantJSON)
 	}
-}
-
-func captureAgentOutput(t *testing.T, run func() error) (string, error) {
-	t.Helper()
-	// Session tests are deliberately serial because stdout and the logger are
-	// process-wide. A file avoids pipe backpressure while the renderer runs.
-	output, err := os.CreateTemp(t.TempDir(), "agent-output")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, logOutput := os.Stdout, log.Writer()
-	os.Stdout = output
-	log.SetOutput(output)
-	defer func() {
-		os.Stdout = stdout
-		log.SetOutput(logOutput)
-		output.Close()
-	}()
-	runErr := run()
-	if _, err := output.Seek(0, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	data, err := io.ReadAll(output)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(data), runErr
 }
