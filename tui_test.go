@@ -15,10 +15,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func TestChatTUITurnHistoryAndFailure(t *testing.T) {
+func TestChatTUITurnTranscriptAndFailure(t *testing.T) {
 	first := agentTestTextDelta("Let me check.")
 	first.ToolCalls = []components.ChatStreamToolCall{agentTestCallDelta(0, "call", "lookup", "{}")}
-	agent, client := newAgentTestClient(t,
+	agent, _ := newAgentTestClient(t,
 		agentTestStream(t, thinkingChunk(0, "Checking "), thinkingChunk(0, "files."), thinkingChunk(1, "Reviewing paths."), agentTestChunk(first)),
 		agentTestStream(t, agentTestChunk(agentTestTextDelta("Found it."))),
 		agentTestStream(t, agentTestChunk(agentTestTextDelta("**Partial reply")),
@@ -30,7 +30,7 @@ func TestChatTUITurnHistoryAndFailure(t *testing.T) {
 	})})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	m := newChatTUI(ctx, agent.model, agent.runTurn, nil)
+	m := newChatTUI(ctx, agent.model, newChatSession(agent.runTurn), nil)
 	defer m.close()
 	m.Init()
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
@@ -41,21 +41,14 @@ func TestChatTUITurnHistoryAndFailure(t *testing.T) {
 	finishTurn := func(prompt string) {
 		t.Helper()
 		m.input.SetValue(prompt)
-		m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-		if m.events == nil || !m.spinning || m.entries[m.thinking-1].text != prompt {
-			t.Fatal("submission did not immediately show the prompt and pending state")
+		if _, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter}); cmd == nil || m.events == nil {
+			t.Fatal("submission did not start reading session events")
 		}
 		m.input.SetValue("Draft next message")
 		if _, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter}); cmd != nil {
 			t.Fatal("second submit started while a turn was active")
 		}
-		for m.events != nil {
-			msg := readTurnEvents(ctx, m.events)()
-			if msg == nil {
-				t.Fatal("turn stream closed before completion")
-			}
-			m.Update(msg)
-		}
+		readTUITurn(t, m)
 		drainReveals(t, m)
 		if m.spinning || m.events != nil {
 			t.Fatal("completed turn left the composer busy")
@@ -69,21 +62,15 @@ func TestChatTUITurnHistoryAndFailure(t *testing.T) {
 	if got := entryTexts(m); !slices.Equal(got, []string{"Find it", "Checking files.", "Reviewing paths.", "Let me check.", "Running tool… (1/1)", "Reviewing tool results…", "Found it."}) {
 		t.Fatalf("tool rounds did not produce separate replies: %+v", m.entries)
 	}
-	committed := []components.ChatMessages{
-		agentTestUser("Find it"), client.requests[1].Messages[1],
-		agentTestToolResult("call", "lookup result"), components.CreateChatMessagesAssistant(agentTestAssistant("Found it.")),
-	}
-	assertAgentJSON(t, m.history, committed)
-
 	finishTurn("Fail this turn")
 	last := len(m.entries) - 1
 	if m.entries[last-1].text != "**Partial reply" || m.entries[last-1].markdown || m.entries[last].role != "Turn failed" || !strings.Contains(m.entries[last].text, "provider unavailable") {
 		t.Fatalf("failed turn did not retain its partial reply and error: %+v", m.entries)
 	}
-	assertAgentJSON(t, m.history, committed)
-
 	finishTurn("Try again")
-	assertAgentJSON(t, client.requests[3].Messages, append(committed, agentTestUser("Try again")))
+	if got := m.entries[len(m.entries)-1].text; got != "Back online." {
+		t.Fatalf("TUI did not recover after the failed turn: %q", got)
+	}
 }
 
 func thinkingChunk(index int64, text string) components.ChatStreamChunk {
@@ -110,17 +97,28 @@ func drainReveals(t *testing.T, m *chatTUI) {
 	}
 }
 
+func readTUITurn(t *testing.T, m *chatTUI) {
+	t.Helper()
+	for m.events != nil {
+		msg := readTurnEvents(m.ctx, m.events)()
+		if msg == nil {
+			t.Fatal("timed out waiting for session events")
+		}
+		m.Update(msg)
+	}
+}
+
 func TestChatTUIThinkingRowsAndPacedReply(t *testing.T) {
 	m := newChatTUI(t.Context(), "model", nil, nil)
 	defer m.close()
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
-	m.beginRound("Waiting for model…")
 	m.Update(turnEvents{
-		{summary: &thinkingSummary{text: "Checking "}},
-		{summary: &thinkingSummary{text: "files."}},
-		{summary: &thinkingSummary{text: "Reviewing paths.", key: summaryKey{id: "second"}}},
-		{delta: []byte("👩‍💻e\u0301 This is the entire reply in one provider chunk.")},
-		{result: &turnResult{err: errors.New("network error")}},
+		{kind: turnModelWait},
+		{kind: turnSummary, summary: thinkingSummary{text: "Checking "}},
+		{kind: turnSummary, summary: thinkingSummary{text: "files."}},
+		{kind: turnSummary, summary: thinkingSummary{text: "Reviewing paths.", key: summaryKey{id: "second"}}},
+		{kind: turnText, text: "👩‍💻e\u0301 This is the entire reply in one provider chunk."},
+		{kind: turnFailed, err: errors.New("network error")},
 	})
 	assertSpinner := func(text string) {
 		t.Helper()
@@ -151,22 +149,15 @@ func TestChatTUIThinkingRowsAndPacedReply(t *testing.T) {
 }
 
 func TestChatTUIToolProgressWithoutSummaries(t *testing.T) {
-	first := agentTestTextDelta("Checking now.")
-	first.ToolCalls = []components.ChatStreamToolCall{
-		agentTestCallDelta(0, "read-call", "read", `{"path":"agent.go","start_line":42}`),
-		agentTestCallDelta(1, "grep-call", "grep", `{"pattern":"RunTurn","path":"src"}`),
-	}
-	agent, _ := newAgentTestClient(t,
-		agentTestStream(t, agentTestChunk(first)),
-		agentTestStream(t, agentTestChunk(agentTestTextDelta("Done."))),
-	)
-	agent.AddTools([]Tool{
-		agentTestTool("read", func(context.Context, json.RawMessage) (string, error) { return "file contents", nil }),
-		agentTestTool("grep", func(context.Context, json.RawMessage) (string, error) { return "", errors.New("search unavailable") }),
-	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	m := newChatTUI(ctx, agent.model, agent.runTurn, nil)
+	session := scriptedSession(func(text string) []turnEvent {
+		if text != "Check the code" {
+			t.Fatalf("submitted text = %q", text)
+		}
+		return toolTurnScript()
+	})
+	m := newChatTUI(ctx, "test-model", session, nil)
 	defer m.close()
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 25})
 	m.input.SetValue("Check the code")
@@ -178,14 +169,8 @@ func TestChatTUIToolProgressWithoutSummaries(t *testing.T) {
 			t.Fatalf("no inline spinner for %q: %q", text, m.chat.View())
 		}
 	}
+	readTUITurn(t, m)
 	assertActive("Waiting for model…")
-	for m.events != nil {
-		msg := readTurnEvents(ctx, m.events)()
-		if msg == nil {
-			t.Fatal("turn stream closed before completion")
-		}
-		m.Update(msg)
-	}
 	m.Update(revealTickMsg{})
 	if got := entryTexts(m); !slices.Equal(got, []string{"Check the code", "Waiting for model…", "Ch"}) {
 		t.Fatalf("tool status overtook paced text: %q", got)
@@ -213,14 +198,14 @@ func TestChatTUIScrollDuringStream(t *testing.T) {
 	defer m.close()
 	m.Update(tea.WindowSizeMsg{Width: 60, Height: 10})
 	m.assistant = -1
-	m.Update(turnEvents{{delta: []byte(strings.Repeat("older line\n", 25))}})
+	m.Update(turnEvents{{kind: turnText, text: strings.Repeat("older line\n", 25)}})
 	drainReveals(t, m)
 	if !m.chat.AtBottom() || m.chat.AtTop() {
 		t.Fatal("new output did not scroll the viewport to the bottom")
 	}
 	m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
 	oldOffset := m.chat.YOffset()
-	m.Update(turnEvents{{delta: []byte(strings.Repeat("new line\n", 4))}})
+	m.Update(turnEvents{{kind: turnText, text: strings.Repeat("new line\n", 4)}})
 	drainReveals(t, m)
 	if m.chat.AtBottom() || m.chat.YOffset() != oldOffset {
 		t.Fatal("streaming pulled the viewport away from the older lines")
@@ -231,7 +216,7 @@ func TestChatTUIScrollDuringStream(t *testing.T) {
 	if !m.chat.AtBottom() {
 		t.Fatal("could not page back to the bottom")
 	}
-	m.Update(turnEvents{{delta: []byte("latest line\n")}})
+	m.Update(turnEvents{{kind: turnText, text: "latest line\n"}})
 	drainReveals(t, m)
 	if !m.chat.AtBottom() || !strings.Contains(ansi.Strip(m.View().Content), "latest line") {
 		t.Fatal("viewport did not resume following the stream")
@@ -245,17 +230,16 @@ func TestChatTUIRendersOnlyCompletedFinalReplyAsMarkdown(t *testing.T) {
 	defer m.close()
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.Update(turnEvents{
-		{delta: []byte(preamble)},
-		{newRound: true},
-		{delta: []byte(reply)},
+		{kind: turnText, text: preamble},
+		{kind: turnToolHandoff},
+		{kind: turnText, text: reply},
 	})
 	drainReveals(t, m)
 	before := ansi.Strip(m.chat.GetContent())
 	if !strings.Contains(before, "# Result") || !strings.Contains(before, "**First item**") || !strings.Contains(before, "```go") {
 		t.Fatalf("unfinished reply did not display raw Markdown: %q", before)
 	}
-	history := []components.ChatMessages{components.CreateChatMessagesAssistant(agentTestAssistant(reply))}
-	m.Update(turnEvents{{result: &turnResult{history: history}}})
+	m.Update(turnEvents{{kind: turnCompleted}})
 	after := ansi.Strip(m.chat.GetContent())
 	for _, want := range []string{preamble, "Result", "• First item", "fmt.Println(42)"} {
 		if !strings.Contains(after, want) {
@@ -270,7 +254,6 @@ func TestChatTUIRendersOnlyCompletedFinalReplyAsMarkdown(t *testing.T) {
 	if m.entries[m.assistant].text != reply {
 		t.Error("rendering changed the source reply")
 	}
-	assertAgentJSON(t, m.history, history)
 }
 
 func TestChatTUIMarkdownReflowsWithoutFollowingWhenScrolledUp(t *testing.T) {
@@ -279,11 +262,11 @@ func TestChatTUIMarkdownReflowsWithoutFollowingWhenScrolledUp(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 88, Height: 12})
 	m.entries = []chatEntry{{role: "You", text: strings.Repeat("Older message\n", 20)}}
 	m.updateTranscript(true)
-	m.Update(turnEvents{{delta: []byte("# Result\n\n" + strings.Repeat("A paragraph with enough words to reflow. ", 6))}})
+	m.Update(turnEvents{{kind: turnText, text: "# Result\n\n" + strings.Repeat("A paragraph with enough words to reflow. ", 6)}})
 	drainReveals(t, m)
 	m.chat.GotoTop()
 	m.chat.SetYOffset(3)
-	m.Update(turnEvents{{result: &turnResult{}}})
+	m.Update(turnEvents{{kind: turnCompleted}})
 	if m.chat.YOffset() != 3 {
 		t.Fatal("Markdown completion moved the viewport")
 	}
@@ -325,14 +308,14 @@ func TestChatTUIQuitCancelsBlockedStream(t *testing.T) {
 	stopped := make(chan struct{})
 	run := func(ctx context.Context, _ []components.ChatMessages, emit func(turnEvent)) ([]components.ChatMessages, error) {
 		defer close(stopped)
-		for range turnBufferSize {
+		for range turnBufferSize - 1 {
 			emit(turnEvent{kind: turnText, text: "queued"})
 		}
 		close(full)
 		emit(turnEvent{kind: turnText, text: "blocked until the turn is canceled"})
 		return nil, ctx.Err()
 	}
-	m := newChatTUI(t.Context(), "model", run, nil)
+	m := newChatTUI(t.Context(), "model", newChatSession(run), nil)
 	defer m.close()
 	m.input.SetValue("Start")
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})

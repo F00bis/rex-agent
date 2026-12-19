@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"log"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
@@ -14,13 +12,11 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/OpenRouterTeam/go-sdk/models/components"
 	"github.com/charmbracelet/x/ansi"
 )
 
 const (
 	sidebarBreakpoint = 76
-	turnBufferSize    = 64
 	revealInterval    = 16 * time.Millisecond
 	progressInterval  = 100 * time.Millisecond
 	charsPerTick      = 2
@@ -42,31 +38,21 @@ type chatEntry struct {
 	renderWidth int
 }
 
-type turnRunner func(context.Context, []components.ChatMessages, func(turnEvent)) ([]components.ChatMessages, error)
-
-type turnResult struct {
-	history []components.ChatMessages
-	err     error
+type queuedTurnEvent struct {
+	turnEvent
+	delta []byte
 }
 
-type tuiTurnEvent struct {
-	delta    []byte
-	summary  *thinkingSummary
-	progress *turnEvent
-	newRound bool
-	result   *turnResult
-}
-
-type turnEvents []tuiTurnEvent
+type turnEvents []turnEvent
+type turnStreamClosed struct{}
 type revealTickMsg struct{}
 
 type chatTUI struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	worker sync.WaitGroup
-	run    turnRunner
-	logger *log.Logger
-	model  string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	session chatSession
+	logger  *log.Logger
+	model   string
 
 	input   textinput.Model
 	chat    viewport.Model
@@ -77,12 +63,11 @@ type chatTUI struct {
 	inset   int
 	header  string
 
-	history         []components.ChatMessages
 	entries         []chatEntry
-	events          <-chan tuiTurnEvent
-	pending         []tuiTurnEvent // presentation queue, in provider order
-	assistant       int            // active reply row, or -1 before its first text
-	thinking        int            // active thinking row, or -1 when stopped
+	events          <-chan turnEvent
+	pending         []queuedTurnEvent // presentation queue, in provider order
+	assistant       int               // active reply row, or -1 before its first text
+	thinking        int               // active thinking row, or -1 when stopped
 	summaries       map[summaryKey]int
 	spinning        bool
 	revealScheduled bool
@@ -90,19 +75,19 @@ type chatTUI struct {
 	receivedText    bool
 }
 
-func runChatTUI(ctx context.Context, agent *Agent, logger *log.Logger) error {
-	m := newChatTUI(ctx, agent.model, agent.runTurn, logger)
+func runChatTUI(ctx context.Context, model string, session chatSession, logger *log.Logger) error {
+	m := newChatTUI(ctx, model, session, logger)
 	defer m.close()
 	_, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	return err
 }
 
-func newChatTUI(ctx context.Context, model string, run turnRunner, logger *log.Logger) *chatTUI {
+func newChatTUI(ctx context.Context, model string, session chatSession, logger *log.Logger) *chatTUI {
 	ctx, cancel := context.WithCancel(ctx)
 	input := textinput.New()
 	input.Placeholder = "Type a message…"
 	return &chatTUI{
-		ctx: ctx, cancel: cancel, run: run, logger: logger, model: terminalText(model),
+		ctx: ctx, cancel: cancel, session: session, logger: logger, model: terminalText(model),
 		input: input, chat: viewport.New(viewport.WithWidth(1), viewport.WithHeight(0)),
 		assistant: -1, thinking: -1,
 	}
@@ -110,7 +95,11 @@ func newChatTUI(ctx context.Context, model string, run turnRunner, logger *log.L
 
 func (m *chatTUI) close() {
 	m.cancel()
-	m.worker.Wait()
+	if m.events != nil {
+		// The session closes the stream after inference and tool work end.
+		for range m.events {
+		}
+	}
 }
 
 func (m *chatTUI) Init() tea.Cmd { return m.input.Focus() }
@@ -150,7 +139,10 @@ func (m *chatTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 	case turnEvents:
-		return m, m.applyEvents(msg)
+		return m, tea.Batch(m.applyEvents(msg), readTurnEvents(m.ctx, m.events))
+	case turnStreamClosed:
+		m.events = nil
+		return m, nil
 	case revealTickMsg:
 		m.revealScheduled = false
 		m.holdProgress = false
@@ -167,71 +159,34 @@ func (m *chatTUI) submit() tea.Cmd {
 	if m.events != nil || len(m.pending) != 0 || strings.TrimSpace(text) == "" {
 		return nil
 	}
-	follow := m.chat.AtBottom()
+	events, err := m.session.Submit(m.ctx, text)
+	if err != nil {
+		return m.applyEvents(turnEvents{{kind: turnFailed, err: err}})
+	}
 	m.input.Reset()
-	m.entries = append(m.entries, chatEntry{role: "You", text: text})
-	m.receivedText = false
-	m.beginRound(turnEvent{kind: turnModelWait}.status())
-	spin := m.syncSpinner()
-	m.updateTranscript(follow)
-
-	history := append(slices.Clone(m.history), userChatMessage(text))
-	events := make(chan tuiTurnEvent, turnBufferSize)
 	m.events = events
-	m.worker.Add(1)
-	go func() {
-		defer m.worker.Done()
-		defer close(events)
-		send := func(event tuiTurnEvent) {
-			select {
-			case events <- event:
-			case <-m.ctx.Done():
-			}
-		}
-		if m.logger != nil {
-			m.logger.Println("Starting turn")
-		}
-		next, err := m.run(m.ctx, history, func(event turnEvent) {
-			switch event.kind {
-			case turnText:
-				if event.text != "" {
-					send(tuiTurnEvent{delta: []byte(event.text)})
-				}
-			case turnToolHandoff:
-				send(tuiTurnEvent{newRound: true})
-			case turnSummary:
-				send(tuiTurnEvent{summary: &event.summary})
-			case turnToolStarted, turnToolFailed:
-				send(tuiTurnEvent{progress: &event})
-				// The initial model wait is already visible on submission.
-			}
-		})
-		if m.logger != nil {
-			if err != nil {
-				m.logger.Printf("Turn ended: %v", err)
-			} else {
-				m.logger.Println("Turn completed")
-			}
-		}
-		send(tuiTurnEvent{result: &turnResult{history: next, err: err}})
-	}()
-
-	return tea.Batch(readTurnEvents(m.ctx, events), spin)
+	if m.logger != nil {
+		m.logger.Println("Starting turn")
+	}
+	return readTurnEvents(m.ctx, events)
 }
 
 // A single command reads this channel at a time. Drain available events together
 // to avoid rewrapping the whole transcript for every small streaming fragment.
-func readTurnEvents(ctx context.Context, events <-chan tuiTurnEvent) tea.Cmd {
+func readTurnEvents(ctx context.Context, events <-chan turnEvent) tea.Cmd {
+	if events == nil {
+		return nil
+	}
 	return func() tea.Msg {
 		select {
 		case <-ctx.Done():
 			return nil
 		case event, ok := <-events:
 			if !ok {
-				return nil
+				return turnStreamClosed{}
 			}
 			batch := turnEvents{event}
-			for len(batch) < turnBufferSize && event.result == nil {
+			for len(batch) < turnBufferSize {
 				select {
 				case event, ok = <-events:
 					if !ok {
@@ -249,22 +204,31 @@ func readTurnEvents(ctx context.Context, events <-chan tuiTurnEvent) tea.Cmd {
 
 func (m *chatTUI) applyEvents(events turnEvents) tea.Cmd {
 	for _, event := range events {
-		if event.result != nil {
-			m.events = nil
+		switch event.kind {
+		case turnText:
+			if event.text == "" {
+				continue
+			}
+			// Join neighboring fragments before measuring graphemes; a provider
+			// can split an emoji or combining sequence across stream events.
+			if n := len(m.pending); n > 0 && m.pending[n-1].kind == turnText {
+				m.pending[n-1].delta = append(m.pending[n-1].delta, event.text...)
+				continue
+			}
+			m.pending = append(m.pending, queuedTurnEvent{turnEvent: turnEvent{kind: turnText}, delta: []byte(event.text)})
+			continue
+		case turnCompleted:
+			if m.logger != nil {
+				m.logger.Println("Turn completed")
+			}
+		case turnFailed:
+			if m.logger != nil {
+				m.logger.Printf("Turn ended: %v", event.err)
+			}
 		}
-		// Join neighboring fragments before measuring graphemes; a provider
-		// can split an emoji or combining sequence across stream events.
-		if n := len(m.pending); n > 0 && len(event.delta) > 0 && len(m.pending[n-1].delta) > 0 {
-			m.pending[n-1].delta = append(m.pending[n-1].delta, event.delta...)
-		} else {
-			m.pending = append(m.pending, event)
-		}
+		m.pending = append(m.pending, queuedTurnEvent{turnEvent: event})
 	}
-	paint := m.advanceTranscript(0)
-	if m.events != nil {
-		return tea.Batch(paint, readTurnEvents(m.ctx, m.events))
-	}
-	return paint
+	return m.advanceTranscript(0)
 }
 
 func (m *chatTUI) beginRound(status string) {
@@ -274,7 +238,7 @@ func (m *chatTUI) beginRound(status string) {
 	m.entries = append(m.entries, chatEntry{role: "Thinking", text: status})
 }
 
-func (m *chatTUI) addSummary(summary *thinkingSummary) {
+func (m *chatTUI) addSummary(summary thinkingSummary) {
 	idx, exists := m.summaries[summary.key]
 	if !exists {
 		if m.thinking >= 0 && len(m.summaries) == 0 {
@@ -314,7 +278,7 @@ func (m *chatTUI) advanceTranscript(budget int) tea.Cmd {
 		if m.holdProgress {
 			// Even when many events arrive in one batch, give each new
 			// progress row a visible spinner frame before moving on.
-			if event.summary == nil {
+			if event.kind != turnSummary {
 				break
 			}
 			if _, exists := m.summaries[event.summary.key]; !exists {
@@ -344,43 +308,48 @@ func (m *chatTUI) advanceTranscript(budget int) tea.Cmd {
 				break
 			}
 		}
-		switch {
-		case event.result != nil:
+		switch event.kind {
+		case turnUserMessage:
+			m.entries = append(m.entries, chatEntry{role: "You", text: event.text})
+			m.receivedText = false
+			changed = true
+		case turnModelWait:
+			m.beginRound(event.status())
+			changed = true
+		case turnFailed:
 			m.thinking, changed = -1, true
-			if event.result.err != nil {
-				m.entries = append(m.entries, chatEntry{role: "Turn failed", text: event.result.err.Error()})
-			} else {
-				m.history = event.result.history
-				if m.assistant >= 0 {
-					entry := &m.entries[m.assistant]
-					entry.markdown = true
-					entry.rendered = ""
-				}
-				if !m.receivedText {
-					m.entries = append(m.entries, chatEntry{role: "Session", text: "No text returned."})
-				}
+			m.entries = append(m.entries, chatEntry{role: "Turn failed", text: event.err.Error()})
+		case turnCompleted:
+			m.thinking, changed = -1, true
+			if m.assistant >= 0 {
+				entry := &m.entries[m.assistant]
+				entry.markdown = true
+				entry.rendered = ""
 			}
-		case event.newRound:
-			m.beginRound(turnEvent{kind: turnToolHandoff}.status())
+			if !m.receivedText {
+				m.entries = append(m.entries, chatEntry{role: "Session", text: "No text returned."})
+			}
+		case turnToolHandoff:
+			m.beginRound(event.status())
 			m.holdProgress = true
 			budget = 0
 			changed = true
-		case event.progress != nil:
+		case turnToolStarted, turnToolFailed:
 			role := "Thinking"
 			m.thinking = len(m.entries)
-			failed := event.progress.kind == turnToolFailed
+			failed := event.kind == turnToolFailed
 			if failed {
 				role, m.thinking = "Tool failed", -1
 			}
-			m.entries = append(m.entries, chatEntry{role: role, text: event.progress.status()})
+			m.entries = append(m.entries, chatEntry{role: role, text: event.status()})
 			m.assistant = -1
 			m.holdProgress = !failed
 			changed = true
-		case event.summary != nil:
+		case turnSummary:
 			m.addSummary(event.summary)
 			changed = true
 		}
-		*event = tuiTurnEvent{}
+		*event = queuedTurnEvent{}
 		m.pending = m.pending[1:]
 	}
 	spin := m.syncSpinner()

@@ -35,7 +35,7 @@ func colorLabel(label, color string, enabled bool) string {
 	return color + label + "\x1b[39m"
 }
 
-func renderTurn(out io.Writer, events <-chan turnEvent, rexLabel string, rewrite bool) {
+func renderTurn(out io.Writer, events <-chan turnEvent, rexLabel string, rewrite bool) error {
 	ticker := time.NewTicker(16 * time.Millisecond)
 	defer ticker.Stop()
 	prefix := rexLabel + ": "
@@ -106,18 +106,22 @@ func renderTurn(out io.Writer, events <-chan turnEvent, rexLabel string, rewrite
 		}
 	}
 
+	var turnErr error
 	for {
 		select {
 		case event, ok := <-events:
 			if !ok {
 				finishText()
 				finishProgress()
-				return
+				return turnErr
 			}
-			if event.kind == turnSummary {
+			switch event.kind {
+			case turnUserMessage, turnSummary, turnCompleted:
 				continue
-			}
-			if event.kind == turnText {
+			case turnFailed:
+				turnErr = event.err
+				continue
+			case turnText:
 				if event.text == "" {
 					continue
 				}
